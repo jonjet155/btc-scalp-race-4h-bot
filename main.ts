@@ -38,18 +38,18 @@ const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 100;
 const MIN_NOTIONAL = 100_000_000n; // $100 in micro-USDC
 const SLICE = 100_000_000n; // $100 grid slice
-const CORE_TRANCHE = 250_000_000n; // $250
-const CORE_THRESHOLDS = [75, 125, 175, 225]; // DD bps ladder
+const CORE_TRANCHE = 450_000_000n; // $450
+const CORE_THRESHOLDS = [150, 200]; // DD bps ladder
 const CORE_RESET_BPS = 20;
 const MAX_EPISODES = 2;
 const CORE_RSI_MAX = 45;
 const GRID_STEP_BPS = 15;
-const GRID_STEP_LO_BPS = 5;
+const GRID_STEP_LO_BPS = 15;
 const PACE_WINDOW_BARS = 120;
 const PACE_MIN_TRADES = 12;
 const PACE_FLOOR_BARS = 18;
 const RECENTER_BARS = 30;
-const GRID_CAP_VALUE = 300_000_000n; // $300 max grid lots
+const GRID_CAP_VALUE = 100_000_000n; // $100 max grid lots
 const GRID_MAX_POS_VALUE = 900_000_000n; // $900 max total position for grid buys
 const CORE_RESERVE = 500_000_000n; // $500 kept for core tranches
 const RESERVE_DD_BPS = 50;
@@ -137,6 +137,7 @@ function avgEntry(): number {
 /** Raw qty units worth `notional` micro-USDC at raw price `closeRaw`, rounded
  * UP so the value is never a hair below the $100 minimum notional. */
 function qtyForNotional(notional: bigint, closeRaw: bigint): bigint {
+  if (closeRaw === 0n) return 0n;
   // value = qty * price * 10^6 / 10^(8+5)  =>  qty = value * 10^13 / (price * 10^6)
   const den = closeRaw * 1_000_000n;
   return (notional * 10n ** 13n + den - 1n) / den;
@@ -180,6 +181,7 @@ await runBars({
           }
         }
         if (coreQty === 0n) coreAvg = 0;
+        if (coreQty === 0n) lastCoreBuySeq = -1;
         if (gridQty === 0n) gridAvg = 0;
       }
     }
@@ -216,6 +218,7 @@ await runBars({
         orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `cs${nextSellId++}` });
         fullExit = true;
         ref = null;
+        lastCoreBuySeq = -1;
       }
     };
 
