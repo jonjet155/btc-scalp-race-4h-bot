@@ -283,15 +283,15 @@ await runBars({
       // GRID ARM: seed a grid lot whenever none is held; add one when the
       // close falls a step below ref. Core cash is reserved while a washout
       // is forming (DD elevated) or an episode is live.
+      const reserve = episodesBought < MAX_EPISODES && (ddBps >= RESERVE_DD_BPS || episodeActive) ? CORE_RESERVE : 0n;
       if (gridQty === 0n) {
-        if (cash >= SLICE && posValue < GRID_MAX_POS_VALUE) {
+        if (cash >= SLICE + reserve && posValue < GRID_MAX_POS_VALUE) {
           orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
           cash -= SLICE;
           ref = close;
           lastGridTradeSeq = state.seq;
         }
       } else if (ref !== null && close <= ref * (1 - stepBps / 10000)) {
-        const reserve = episodesBought < MAX_EPISODES && (ddBps >= RESERVE_DD_BPS || episodeActive) ? CORE_RESERVE : 0n;
         if (gridValue < GRID_CAP_VALUE && posValue < GRID_MAX_POS_VALUE && cash >= SLICE + reserve) {
           orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
           cash -= SLICE;
@@ -314,7 +314,7 @@ await runBars({
               ref = close;
               lastGridTradeSeq = state.seq;
             }
-          } else if (cash >= SLICE && gridValue < GRID_CAP_VALUE && posValue < GRID_MAX_POS_VALUE) {
+          } else if (cash >= SLICE + reserve && gridValue < GRID_CAP_VALUE && posValue < GRID_MAX_POS_VALUE) {
             orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
             ref = close;
             lastGridTradeSeq = state.seq;
