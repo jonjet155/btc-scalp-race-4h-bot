@@ -134,10 +134,12 @@ function avgEntry(): number {
   return (coreAvg * Number(coreQty) + gridAvg * Number(gridQty)) / Number(tot);
 }
 
-/** Raw qty units worth `notional` micro-USDC at raw price `closeRaw`. */
+/** Raw qty units worth `notional` micro-USDC at raw price `closeRaw`, rounded
+ * UP so the value is never a hair below the $100 minimum notional. */
 function qtyForNotional(notional: bigint, closeRaw: bigint): bigint {
   // value = qty * price * 10^6 / 10^(8+5)  =>  qty = value * 10^13 / (price * 10^6)
-  return (notional * 10n ** 13n) / (closeRaw * 1_000_000n);
+  const den = closeRaw * 1_000_000n;
+  return (notional * 10n ** 13n + den - 1n) / den;
 }
 
 await runBars({
@@ -228,7 +230,9 @@ await runBars({
         // Grid sell: grid lots only, never core lots.
         const sliceQty = qtyForNotional(SLICE, closeRaw);
         const q = gridQty < sliceQty ? gridQty : sliceQty;
-        if (q > 0n && (state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL || q >= gridQty)) {
+        // Never send a below-minimum sell: a slice rounds up to >= $100,
+        // and a whole-grid sell goes only when the grid lots are worth $100.
+        if (q > 0n && state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL) {
           orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `gs${nextSellId++}` });
           ref = close;
           lastGridTradeSeq = state.seq;
@@ -302,7 +306,7 @@ await runBars({
           if (gridQty > 0n && gridValue >= SLICE) {
             const sliceQty = qtyForNotional(SLICE, closeRaw);
             const q = gridQty < sliceQty ? gridQty : sliceQty;
-            if (q > 0n && (state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL || q >= gridQty)) {
+            if (q > 0n && state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL) {
               orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `gs${nextSellId++}` });
               ref = close;
               lastGridTradeSeq = state.seq;
