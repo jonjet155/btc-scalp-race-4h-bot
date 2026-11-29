@@ -38,8 +38,8 @@ const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 100;
 const MIN_NOTIONAL = 100_000_000n; // $100 in micro-USDC
 const SLICE = 100_000_000n; // $100 grid slice
-const CORE_TRANCHE = 450_000_000n; // $450
-const CORE_THRESHOLDS = [150, 200]; // DD bps ladder
+const CORE_TRANCHE = 300_000_000n; // $300
+const CORE_THRESHOLDS = [125, 175, 200]; // DD bps ladder
 const CORE_RESET_BPS = 20;
 const MAX_EPISODES = 2;
 const CORE_RSI_MAX = 45;
@@ -54,7 +54,7 @@ const GRID_MAX_POS_VALUE = 900_000_000n; // $900 max total position for grid buy
 const CORE_RESERVE = 500_000_000n; // $500 kept for core tranches
 const RESERVE_DD_BPS = 50;
 const STOP_LOSS_BPS = -150;
-const TIME_STOP_BARS = 360;
+const TIME_STOP_BARS = 720;
 const CIRCUIT_BREAKER_BPS = 9500; // equity <= 95% of peak (bps of peak)
 
 // --- indicator state (closes only) ---
