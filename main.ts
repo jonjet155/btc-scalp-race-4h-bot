@@ -1,43 +1,60 @@
 // BTC scalp race bot — 1-minute cbBTC scalper (make.fun btc-race-4h-20261129-1500).
 //
-// Two arms, ONE long-only position (max 1 open position, up to 100% of equity):
-//   CORE ARM (profit engine — washout ladder, full size in tranches): when flat,
-//     watch drawdown DD = (trailing 240-bar high / close - 1) in bps. Buy $250
-//     tranches as DD crosses 100, then 150, then 200, then 250 bps — at most one
-//     buy per threshold per episode, only if RSI(14) < 45 and the close ticks up
-//     vs the previous close. An episode resets when DD < 20 bps. Max 2 episodes
-//     per window (counting episodes that bought at least one tranche).
-//   SCALP ARM (frequency engine — small size, keeps the bot trading in flat
-//     markets): when Bollinger z = (close - EMA20) / stdev20 < -1.0 AND
-//     RSI(14) < 45, buy $100 (the minimum) — at most one scalp buy per 30 bars,
-//     only if no core buy in the last 10 bars, and only while the position is
-//     worth less than 100% of equity.
-// Exits (position-level, volume-weighted average entry from filled buys):
-//   TP ladder 25% at +80 / +150 / +250 bps, rest at +400 bps; stop-loss sell
-//   all at -150 bps; time-stop sell all when the oldest open lot is >= 360
-//   bars old; reversal exit sell 50% when z >= +1.5 and gain >= +40 bps;
-//   circuit breaker: equity <= 95% of peak equity sells all and halts trading.
-// All indicators run on closes only (float64, deterministic). No lookahead:
-// decisions use closed bars only; fills happen at the next bar's open.
-// No clock, no randomness, no environment reads.
+// Two arms, ONE long-only position (max 1 open position, up to 100% of equity),
+// tracked as two lots so the frequency arm never liquidates the profit arm:
+//
+//   CORE ARM (profit engine — washout ladder): watch drawdown DD = (trailing
+//     240-bar high / close - 1) in bps. Buy $250 tranches as DD crosses 75,
+//     then 125, then 175, then 225 bps — at most one buy per threshold per
+//     episode, only if RSI(14) < 45. An episode resets when DD < 20 bps. Max
+//     2 episodes per window. Core lots ride to the final flatten: the dev
+//     window's only washout (bars ~1042-1341, max DD 219 bps) recovered
+//     +200 bps, so holding through the recovery is where the money is. Only
+//     a stop-loss (-150 bps vs average entry), a time-stop (360 bars from the
+//     last CORE buy) or the circuit breaker sells core lots.
+//   GRID ARM (frequency engine — $100 slices): a grid around a reference
+//     price: buy $100 when the close falls one step below ref, sell $100 of
+//     grid lots only when it rises one step above ref. Step is 15 bps, or
+//     5 bps while the trailing 120 bars hold fewer than 12 filled trades
+//     (pace control). Ref recenters to the close after 30 bars without a
+//     grid trade, so slow drifts keep cycling. Grid lots are capped at $300
+//     and the whole position at $900, and grid buys keep a $500 cash reserve
+//     for core tranches while a washout is forming (DD >= 50 bps) or an
+//     episode is live.
+//   PACE FLOOR (John: the bot must not stay idle): if 18 bars pass with no
+//     fill at all, force one $100 grid-lot trade (sell a grid lot if one is
+//     held, else buy one). Core lots are never touched by the floor.
+//
+// Safety: stop-loss sells all at -150 bps vs average entry; circuit breaker
+// sells all and halts trading if equity falls to 95% of peak equity.
+// All indicators run on closes only (EMA(20), RSI(14) Wilder, trailing
+// 240-bar high; float64, deterministic). No lookahead: decisions use closed
+// bars only; fills happen at the next bar's open. No clock, no randomness,
+// no environment reads. Every order caps slippage at 100 bps (1%).
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 100;
 const MIN_NOTIONAL = 100_000_000n; // $100 in micro-USDC
+const SLICE = 100_000_000n; // $100 grid slice
 const CORE_TRANCHE = 250_000_000n; // $250
-const SCALP_SIZE = 100_000_000n; // $100
-const CORE_THRESHOLDS = [100, 150, 200, 250]; // DD bps ladder
+const CORE_THRESHOLDS = [75, 125, 175, 225]; // DD bps ladder
 const CORE_RESET_BPS = 20;
 const MAX_EPISODES = 2;
-const SCALP_COOLDOWN = 30; // bars between scalp buys
-const CORE_COOLDOWN_FOR_SCALP = 10; // bars after a core buy with no scalp buy
-const TP_LEVELS = [80, 150, 250, 400]; // gain bps
+const CORE_RSI_MAX = 45;
+const GRID_STEP_BPS = 15;
+const GRID_STEP_LO_BPS = 5;
+const PACE_WINDOW_BARS = 120;
+const PACE_MIN_TRADES = 12;
+const PACE_FLOOR_BARS = 18;
+const RECENTER_BARS = 30;
+const GRID_CAP_VALUE = 300_000_000n; // $300 max grid lots
+const GRID_MAX_POS_VALUE = 900_000_000n; // $900 max total position for grid buys
+const CORE_RESERVE = 500_000_000n; // $500 kept for core tranches
+const RESERVE_DD_BPS = 50;
 const STOP_LOSS_BPS = -150;
 const TIME_STOP_BARS = 360;
-const REVERSAL_Z = 1.5;
-const REVERSAL_MIN_GAIN_BPS = 40;
 const CIRCUIT_BREAKER_BPS = 9500; // equity <= 95% of peak (bps of peak)
 
 // --- indicator state (closes only) ---
@@ -48,23 +65,26 @@ let rsiGain: number | null = null;
 let rsiLoss: number | null = null;
 const rsiFirst: number[] = [];
 let prevClose: number | null = null;
-/** Close before the bar currently being answered (pushClose overwrites prevClose). */
-let closeBeforeBar: number | null = null;
 
-// --- position tracking from fills (exact: fill price and qty) ---
-let myQty = 0n; // raw qty units held (qty_scale 8)
-let avgEntry = 0; // volume-weighted average entry price, raw price units
-let oldestLotSeq = -1; // seq of the first fill of the current position
-let tpHit = new Set<number>(); // TP levels already taken for this position
+// --- lot tracking from fills (client_id prefix: c = core, g = grid) ---
+let coreQty = 0n; // raw qty units (qty_scale 8)
+let gridQty = 0n;
+let coreAvg = 0; // volume-weighted average entry, raw price units
+let gridAvg = 0;
+let lastCoreBuySeq = -1;
+let fillSeqs: number[] = []; // seq of every filled order (pace control)
 
 // --- arm state ---
 let episodeActive = false;
-let episodeHit = new Set<number>(); // core thresholds already bought this episode
+let episodeHit = new Set<number>();
 let episodesBought = 0;
-let lastCoreBuySeq = -100000;
-let lastScalpBuySeq = -100000;
 let peakEquity = 0n;
 let halted = false;
+let ref: number | null = null; // grid reference price (raw units)
+let lastGridTradeSeq = -100000;
+let nextCoreId = 1;
+let nextGridId = 1;
+let nextSellId = 1;
 
 function pushClose(c: number): void {
   closes.push(c);
@@ -101,20 +121,6 @@ function rsi(): number | null {
   return moved === 0 ? 50 : (100 * rsiGain) / moved;
 }
 
-function stdev20(): number | null {
-  if (closes.length < 20 || ema20 === null) return null;
-  const last20 = closes.slice(-20);
-  const mean = last20.reduce((a, x) => a + x, 0) / 20;
-  const variance = last20.reduce((a, x) => a + (x - mean) * (x - mean), 0) / 20;
-  return Math.sqrt(variance);
-}
-
-function bollingerZ(close: number): number | null {
-  const sd = stdev20();
-  if (ema20 === null || sd === null || sd === 0) return null;
-  return (close - ema20) / sd;
-}
-
 function trailingHigh240(): number | null {
   if (closes.length === 0) return null;
   let hi = closes[0];
@@ -122,53 +128,66 @@ function trailingHigh240(): number | null {
   return hi;
 }
 
-function gainBps(close: number): number | null {
-  if (myQty === 0n || avgEntry === 0) return null;
-  return ((close - avgEntry) / avgEntry) * 10000;
+function avgEntry(): number {
+  const tot = coreQty + gridQty;
+  if (tot === 0n) return 0;
+  return (coreAvg * Number(coreQty) + gridAvg * Number(gridQty)) / Number(tot);
 }
 
-function sellQty(fracNum: bigint, fracDen: bigint): bigint {
-  const q = (myQty * fracNum) / fracDen;
-  return q > 0n ? q : 0n;
+/** Raw qty units worth `notional` micro-USDC at raw price `closeRaw`. */
+function qtyForNotional(notional: bigint, closeRaw: bigint): bigint {
+  // value = qty * price * 10^6 / 10^(8+5)  =>  qty = value * 10^13 / (price * 10^6)
+  return (notional * 10n ** 13n) / (closeRaw * 1_000_000n);
 }
 
 await runBars({
   onBatch(state: BarsState, batch) {
-    closeBeforeBar = prevClose;
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar !== undefined) pushClose(Number(bar.c));
 
-    // Fold this batch's fills into our lot records (fills are for orders
+    // Fold this batch's fills into the lot records (fills are for orders
     // decided on the previous batch; the account already includes them).
     for (const f of batch.fills) {
       if (f.symbol !== SYMBOL || f.status !== 'filled') continue;
       const qty = BigInt(f.qty);
       const price = Number(f.price);
+      fillSeqs.push(state.seq);
       if (f.side === 'buy') {
-        if (myQty === 0n) {
-          oldestLotSeq = state.seq;
-          tpHit = new Set<number>();
-          avgEntry = price;
-          myQty = qty;
+        if (f.client_id.startsWith('c')) {
+          lastCoreBuySeq = state.seq;
+          coreAvg = coreQty === 0n ? price : (coreAvg * Number(coreQty) + price * Number(qty)) / Number(coreQty + qty);
+          coreQty += qty;
         } else {
-          avgEntry = (avgEntry * Number(myQty) + price * Number(qty)) / Number(myQty + qty);
-          myQty += qty;
+          gridAvg = gridQty === 0n ? price : (gridAvg * Number(gridQty) + price * Number(qty)) / Number(gridQty + qty);
+          gridQty += qty;
         }
       } else {
-        myQty -= qty;
-        if (myQty <= 0n) {
-          myQty = 0n;
-          avgEntry = 0;
-          oldestLotSeq = -1;
-          tpHit = new Set<number>();
+        // Sell: take from the named arm first, then the other arm.
+        let left = qty;
+        const takeFromCoreFirst = f.client_id.startsWith('cs');
+        for (let k = 0; k < 2 && left > 0n; k++) {
+          const fromCore = k === 0 ? takeFromCoreFirst : !takeFromCoreFirst;
+          if (fromCore) {
+            const take = coreQty < left ? coreQty : left;
+            coreQty -= take;
+            left -= take;
+          } else {
+            const take = gridQty < left ? gridQty : left;
+            gridQty -= take;
+            left -= take;
+          }
         }
+        if (coreQty === 0n) coreAvg = 0;
+        if (gridQty === 0n) gridAvg = 0;
       }
     }
 
     if (state.warmingUp || bar === undefined) return [];
     const close = Number(bar.c);
+    const closeRaw = BigInt(bar.c);
     const held = state.positions.get(SYMBOL);
     const heldQty = held !== undefined ? held.qty : 0n;
+    const totQty = coreQty + gridQty;
 
     // Peak equity + circuit breaker (checked before any new order).
     if (state.equity > peakEquity) peakEquity = state.equity;
@@ -176,66 +195,57 @@ await runBars({
       halted = true;
     }
 
+    // Pace control: tight grid step while the trailing 120 bars are quiet.
+    let recentTrades = 0;
+    for (const s of fillSeqs) if (s > state.seq - PACE_WINDOW_BARS) recentTrades++;
+    const stepBps = recentTrades < PACE_MIN_TRADES ? GRID_STEP_LO_BPS : GRID_STEP_BPS;
+
+    // Recenter the grid after a quiet stretch so local swings can trigger.
+    if (gridQty > 0n && ref !== null && state.seq - lastGridTradeSeq >= RECENTER_BARS) {
+      ref = close;
+      lastGridTradeSeq = state.seq;
+    }
+
     const orders: (SellInput | BuyInput)[] = [];
     let fullExit = false;
 
+    const sellAll = (): void => {
+      if (heldQty > 0n) {
+        orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `cs${nextSellId++}` });
+        fullExit = true;
+        ref = null;
+      }
+    };
+
     // --- EXITS (sells first) ---
-    if (heldQty > 0n && myQty > 0n && !halted) {
-      const gain = gainBps(close);
-      const z = bollingerZ(close);
-      const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-      const sellValue = (q: bigint): bigint => state.value(SYMBOL, q, BigInt(bar.c));
-      // A partial sell worth less than the minimum is sent as a full sell
-      // instead (a small scalp position cannot sell a 25% slice otherwise).
-      const pushSell = (q: bigint, full: boolean): void => {
-        if (q <= 0n) return;
-        if (q >= heldQty) {
-          orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          fullExit = true;
-          return;
-        }
-        if (!full && sellValue(q) < minNotional) {
-          orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          fullExit = true;
-          return;
-        }
-        orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      };
-      if (gain !== null) {
-        if (gain <= STOP_LOSS_BPS) {
-          pushSell(heldQty, true);
-        } else if (oldestLotSeq >= 0 && state.seq - oldestLotSeq >= TIME_STOP_BARS) {
-          pushSell(heldQty, true);
-        } else {
-          // TP ladder: 25% at +80 / +150 / +250, rest at +400.
-          for (const level of TP_LEVELS) {
-            if (gain >= level && !tpHit.has(level)) {
-              tpHit.add(level);
-              if (level === 400) pushSell(heldQty, true);
-              else pushSell(sellQty(1n, 4n), false);
-              break;
-            }
-          }
-          // Reversal exit: 50% when z >= +1.5 and gain >= +40 bps.
-          if (!fullExit && z !== null && z >= REVERSAL_Z && gain >= REVERSAL_MIN_GAIN_BPS) {
-            pushSell(sellQty(1n, 2n), false);
-          }
+    if (heldQty > 0n && totQty > 0n && !halted) {
+      const gain = ((close - avgEntry()) / avgEntry()) * 10000;
+      if (gain <= STOP_LOSS_BPS) {
+        sellAll();
+      } else if (lastCoreBuySeq >= 0 && state.seq - lastCoreBuySeq >= TIME_STOP_BARS) {
+        sellAll();
+      } else if (gridQty > 0n && ref !== null && close >= ref * (1 + stepBps / 10000)) {
+        // Grid sell: grid lots only, never core lots.
+        const sliceQty = qtyForNotional(SLICE, closeRaw);
+        const q = gridQty < sliceQty ? gridQty : sliceQty;
+        if (q > 0n && (state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL || q >= gridQty)) {
+          orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `gs${nextSellId++}` });
+          ref = close;
+          lastGridTradeSeq = state.seq;
         }
       }
     } else if (heldQty > 0n && halted) {
-      // Circuit breaker: sell everything, then stop trading.
-      orders.push({ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      fullExit = true;
+      sellAll();
     }
 
     // --- ENTRIES (buys after sells; a sell's proceeds never fund a buy) ---
-    if (!halted && !fullExit && !state.warmingUp) {
+    if (!halted && !fullExit) {
       const r = rsi();
-      const z = bollingerZ(close);
       const hi = trailingHigh240();
       const ddBps = hi !== null && hi > 0 ? ((hi - close) / hi) * 10000 : 0;
       let cash = state.cash;
-      const flat = heldQty === 0n && myQty === 0n;
+      const posValue = heldQty > 0n ? state.value(SYMBOL, heldQty, closeRaw) : 0n;
+      const gridValue = gridQty > 0n ? state.value(SYMBOL, gridQty, closeRaw) : 0n;
 
       // Episode reset: price recovered to near the trailing high.
       if (ddBps < CORE_RESET_BPS) {
@@ -243,10 +253,10 @@ await runBars({
         episodeHit = new Set<number>();
       }
 
-      // CORE ARM: start an episode only while flat; keep adding tranches
-      // while the episode is live. At most one buy per threshold per episode.
-      const canStartEpisode = flat && !episodeActive && episodesBought < MAX_EPISODES;
-      if ((episodeActive || canStartEpisode) && r !== null && r < 45 && closeBeforeBar !== null && close > closeBeforeBar) {
+      // CORE ARM: start an episode while one is live or none is; at most one
+      // buy per threshold per episode. Grid holdings do not block it.
+      const canStartEpisode = !episodeActive && episodesBought < MAX_EPISODES;
+      if ((episodeActive || canStartEpisode) && r !== null && r < CORE_RSI_MAX) {
         for (const th of CORE_THRESHOLDS) {
           if (ddBps >= th && !episodeHit.has(th)) {
             if (cash >= CORE_TRANCHE) {
@@ -255,28 +265,53 @@ await runBars({
                 episodesBought += 1;
               }
               episodeHit.add(th);
-              orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: CORE_TRANCHE, max_slippage_bps: MAX_SLIPPAGE_BPS });
+              orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: CORE_TRANCHE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `c${nextCoreId++}` });
               cash -= CORE_TRANCHE;
-              lastCoreBuySeq = state.seq;
             }
             break; // at most one core tranche per bar
           }
         }
       }
 
-      // SCALP ARM: small buy on a Bollinger dip with weak RSI.
-      if (z !== null && z < -1.0 && r !== null && r < 45) {
-        const posValue = heldQty > 0n ? state.value(SYMBOL, heldQty) : 0n;
-        const room = state.equity > posValue;
-        if (
-          room &&
-          cash >= SCALP_SIZE &&
-          state.seq - lastScalpBuySeq >= SCALP_COOLDOWN &&
-          state.seq - lastCoreBuySeq >= CORE_COOLDOWN_FOR_SCALP
-        ) {
-          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SCALP_SIZE, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          cash -= SCALP_SIZE;
-          lastScalpBuySeq = state.seq;
+      // GRID ARM: seed a grid lot whenever none is held; add one when the
+      // close falls a step below ref. Core cash is reserved while a washout
+      // is forming (DD elevated) or an episode is live.
+      if (gridQty === 0n) {
+        if (cash >= SLICE && posValue < GRID_MAX_POS_VALUE) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
+          cash -= SLICE;
+          ref = close;
+          lastGridTradeSeq = state.seq;
+        }
+      } else if (ref !== null && close <= ref * (1 - stepBps / 10000)) {
+        const reserve = episodesBought < MAX_EPISODES && (ddBps >= RESERVE_DD_BPS || episodeActive) ? CORE_RESERVE : 0n;
+        if (gridValue < GRID_CAP_VALUE && posValue < GRID_MAX_POS_VALUE && cash >= SLICE + reserve) {
+          orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
+          cash -= SLICE;
+          ref = close;
+          lastGridTradeSeq = state.seq;
+        }
+      }
+
+      // PACE FLOOR: if no fill at all in PACE_FLOOR_BARS bars, force one
+      // $100 grid-lot trade (sell a grid lot if one is held, else buy one).
+      // Core lots are never touched by the floor.
+      if (orders.length === 0) {
+        const lastFill = fillSeqs.length > 0 ? fillSeqs[fillSeqs.length - 1] : -100000;
+        if (state.seq - lastFill >= PACE_FLOOR_BARS) {
+          if (gridQty > 0n && gridValue >= SLICE) {
+            const sliceQty = qtyForNotional(SLICE, closeRaw);
+            const q = gridQty < sliceQty ? gridQty : sliceQty;
+            if (q > 0n && (state.value(SYMBOL, q, closeRaw) >= MIN_NOTIONAL || q >= gridQty)) {
+              orders.push({ side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `gs${nextSellId++}` });
+              ref = close;
+              lastGridTradeSeq = state.seq;
+            }
+          } else if (cash >= SLICE && gridValue < GRID_CAP_VALUE && posValue < GRID_MAX_POS_VALUE) {
+            orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `g${nextGridId++}` });
+            ref = close;
+            lastGridTradeSeq = state.seq;
+          }
         }
       }
     }
