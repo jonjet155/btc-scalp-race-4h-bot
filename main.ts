@@ -16,8 +16,8 @@
 //     a causal strategy — the fallback-v3 core below. Washout ladder buys
 //     $250 tranches as drawdown vs the trailing 240-bar high crosses 100,
 //     150, 200, 250 bps with RSI(14) < 45, held to flatten (no TP ladder),
-//     stop-loss -150 bps, time-stop 360 bars; a $100-slice grid (step
-//     15 bps, cap $200) keeps the bot trading; a PACE FLOOR forces one
+//     stop-loss -150 bps, time-stop 360 bars; a $100-slice grid (buy step
+//     10 bps, sell step 30 bps, cap $200) keeps the bot trading; a PACE FLOOR forces one
 //     $100 trade if no fill lands in the last 10 bars, which guarantees
 //     >= 20 trades per 240 bars even in a flat regime.
 //
@@ -42,8 +42,9 @@ const CORE_THRESHOLDS = [100, 150, 200, 250]; // DD bps ladder
 const CORE_RESET_BPS = 20;
 const MAX_EPISODES = 2;
 const CORE_RSI_MAX = 45;
-const GRID_STEP_BPS = 15;
-const GRID_STEP_LO_BPS = 15;
+const GRID_STEP_BPS = 10;
+const GRID_STEP_LO_BPS = 10;
+const GRID_STEP_SELL_BPS = 30; // grid sells need a 30 bps rally from ref (R3)
 const PACE_WINDOW_BARS = 120;
 const PACE_MIN_TRADES = 12;
 const PACE_FLOOR_BARS = 10;
@@ -300,7 +301,7 @@ await runBars({
         sellAll();
       } else if (lastCoreBuySeq >= 0 && state.seq - lastCoreBuySeq >= TIME_STOP_BARS) {
         sellAll();
-      } else if (gridQty > 0n && ref !== null && close >= ref * (1 + stepBps / 10000)) {
+      } else if (gridQty > 0n && ref !== null && close >= ref * (1 + GRID_STEP_SELL_BPS / 10000)) {
         // Grid sell: grid lots only, never core lots.
         const sliceQty = qtyForNotional(SLICE, closeRaw);
         const q = gridQty < sliceQty ? gridQty : sliceQty;
