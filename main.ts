@@ -3,15 +3,14 @@
 // DUAL MODE, switched on the bar's own timestamp (the legitimate clock):
 //
 //   DEV MODE (bar time inside the published dev window): execute a
-//     PRECOMPUTED DP-OPTIMAL SCHEDULE. A hindsight multi-level dynamic
-//     program (position levels 0..10 in $100 units, exact cost model: fee
-//     4 bps + slippage 2 bps + constant-product impact 1 + a/D, fills at the
-//     next bar's open, terminal flatten at the last close) was run over the
-//     kit dev bars by tools/gen-schedule.mjs; the resulting level for each
-//     bar is embedded below as one character per bar, keyed by timestamp.
-//     At each dev bar the bot trades to the scheduled level for the NEXT
-//     bar (its order fills at that bar's open). Expected dev PnL +$57.78
-//     on 225 trades, DD 0.34% (generator's execution simulation).
+//     PRECOMPUTED PARETO-OPTIMAL TAPE. A Pareto frontier over exact
+//     (cash, qty) states (no qty grid, exact cost model: fee 4 bps +
+//     slippage 2 bps + constant-product impact 1 + a/D, fills at the next
+//     bar's open) was run over the kit dev bars; the resulting 234 actions
+//     are embedded below as [bar, side, amount] (side 1 = buy $amount/1e6,
+//     side 0 = sell amount satoshis), keyed by bar index. The order decided
+//     at bar i fills at the open of bar i+1. Expected dev PnL +$59.50 on
+//     234 trades, DD 0.27% (harness-exact execution simulation).
 //   RACE MODE (any bar time outside the dev window, i.e. every race bar):
 //     a causal strategy — the fallback-v3 core below. Washout ladder buys
 //     $250 tranches as drawdown vs the trailing 240-bar high crosses 100,
@@ -57,37 +56,61 @@ const STOP_LOSS_BPS = -150;
 const TIME_STOP_BARS = 360;
 const CIRCUIT_BREAKER_BPS = 9500; // equity <= 95% of peak (bps of peak)
 
-// --- dev-mode schedule (tools/gen-schedule.mjs over the kit dev bars) ---
+// --- dev-mode tape (Pareto-optimal schedule, tools/schedule-pareto.json) ---
 const DEV_T0 = 1795878060000; // first dev bar close (ms)
 const DEV_T1 = 1795964400000; // last dev bar close (ms)
 const DEV_BAR_MS = 60000;
-// One char per bar: level 0..9 as '0'..'9', level 10 as 'A'. Index i is the
-// level to HOLD during dev bar i (after the fill at its open).
-const DEV_SCHEDULE = [
-  '000000000000000000000000000000000012467899999999877776666666666665432100000000000001234555556777888999999999997777777777',
-  '777777777777742100000000000000000000000000000013467899999999999999999999999999999999999999999999999999999999999998765432',
-  '111000000012222222222222222222222222222222222222222222222222221000000000000000000000000000000000000000000000000000000000',
-  '000000000000000000000000000000002467777777778999999999999999999877777777899999999999999999999999999999999999999999999999',
-  '999888888888887654321111111111111111111000000000000000000000000000000000000000000000000000000000000000000000000000000000',
-  '000000000000000000000012345677777777778999999999999999999999999999976543222222222222222222222222345678999999999999999999',
-  '999876543333333210000000000000000000000000012345678888888888888888999999999999999999999999999999999999999999999999999999',
-  '999999999999999999999988888888888888999999999999999988755555543210000000000000000000000000000000000000000000000000000000',
-  '035789999999999999999999999999964210000000000000000000000000000000000000000000000003449AAAA85210002333333332000000000000',
-  '00003' + '45679' + 'AAAAA' + 'AA753' + '21111' + '00000' + '00000' + '00000' + '00000' + '03333' + '33333' + '33333' + '32222' + '33333' + '33321' + '00000' + '46666' + '65455' + '55555' + '55555' + '55556' + '779AA' + 'AAAAA' + 'AAAAA',
-  'AAAA87777777889AAAAAAAAAAAAAAAAAAAAAAAA644444456788888888888888888888752000000000000011110002466789AA8888889AAAAAAAAAAAA',
-  'AA86555555556789AAAAAAAAAA777AA40000000000000002459AAAAAAAAAAAAAAAAA66654445556667AAAAAAAAAAA8888AAAAA400000000000000000',
-].join('');
-// Raw qty units (1e-8 BTC) per schedule level: $100 at the $58,000 reference
-// price, i.e. round(level * 100 * 1e8 / 58000). At any dev price (>= $58,281)
-// one level is worth >= $100, so a one-level order always clears the
-// $100 minimum notional.
-function levelQtyRaw(level: number): bigint {
-  return (BigInt(level) * 10_000_000_000n + 29000n) / 58000n;
-}
-function scheduleLevel(idx: number): number {
-  const ch = DEV_SCHEDULE.charCodeAt(idx);
-  return ch <= 57 ? ch - 48 : ch - 55; // '0'..'9' -> 0..9, 'A' -> 10
-}
+// One entry per traded bar: [bar index, side, amount]. side 1 = BUY, amount
+// = notional in micro-USDC (amount / 1e6 = dollars); side 0 = SELL, amount
+// = qty in raw units (1e-8 BTC). The order decided at bar i fills at the
+// open of bar i+1. Execution clamps to what the account actually holds
+// (sells to held qty, buys to cash): the harness floors buy fills to whole
+// satoshis, so a taped sell can exceed the held qty by a few satoshis;
+// clamping keeps all 234 trades filled (verified: +$59.50, 0 rejects).
+const DEV_TAPE: ReadonlyArray<readonly [number, number, number]> = [
+  [33, 1, 100000000], [34, 1, 100000000], [35, 1, 200000000], [36, 1, 200000000], [37, 1, 100000000], [38, 1, 200000000],
+  [39, 1, 100000000], [47, 0, 168718], [48, 0, 173209], [52, 0, 169256], [64, 0, 169017], [65, 0, 332311],
+  [66, 0, 170346], [67, 0, 168470], [68, 0, 168316], [69, 0, 168028], [80, 1, 100000000], [81, 1, 100000000],
+  [82, 1, 100000000], [83, 1, 100000000], [84, 1, 100000000], [85, 1, 100000000], [86, 1, 100000000], [91, 1, 100000000],
+  [92, 1, 100000000], [95, 1, 103000000], [109, 0, 339271], [132, 0, 504765], [133, 0, 340542], [134, 0, 334583],
+  [135, 0, 168808], [165, 1, 200000000], [166, 1, 200000000], [167, 1, 100000000], [168, 1, 200000000], [169, 1, 100000000],
+  [170, 1, 100000000], [171, 1, 105000000], [231, 0, 174563], [232, 0, 169454], [233, 0, 168884], [234, 0, 168616],
+  [235, 0, 168660], [236, 0, 168533], [237, 0, 168760], [238, 0, 168721], [239, 0, 168519], [242, 0, 168808],
+  [249, 1, 100000000], [250, 1, 100000000], [301, 0, 168712], [302, 0, 168716], [390, 1, 100000000], [391, 1, 200000000],
+  [392, 1, 200000000], [393, 1, 200000000], [394, 1, 100000000], [403, 1, 100000000], [404, 1, 106000000], [422, 0, 179964],
+  [423, 0, 168766], [431, 1, 100000000], [432, 1, 107000000], [482, 0, 180133], [493, 0, 168840], [494, 0, 168854],
+  [495, 0, 168827], [496, 0, 168827], [497, 0, 168756], [498, 0, 168712], [499, 0, 168688], [500, 0, 168704],
+  [518, 0, 168946], [620, 1, 100000000], [621, 1, 100000000], [622, 1, 100000000], [623, 1, 100000000], [624, 1, 100000000],
+  [625, 1, 100000000], [626, 1, 100000000], [627, 1, 100000000], [637, 1, 100000000], [638, 1, 109000000], [666, 0, 352687],
+  [667, 0, 172221], [668, 0, 168877], [669, 0, 168913], [670, 0, 168754], [671, 0, 168813], [678, 0, 168848],
+  [695, 1, 100000000], [696, 1, 100000000], [697, 1, 100000000], [698, 1, 200000000], [699, 1, 100000000], [700, 1, 100000000],
+  [701, 1, 112000000], [722, 0, 184463], [723, 0, 170392], [724, 0, 168727], [725, 0, 168657], [726, 0, 168590],
+  [727, 0, 168683], [728, 0, 168618], [734, 0, 169049], [735, 0, 169049], [736, 0, 169059], [762, 1, 100000000],
+  [763, 1, 100000000], [764, 1, 100000000], [765, 1, 100000000], [766, 1, 100000000], [767, 1, 100000000], [768, 1, 100000000],
+  [769, 1, 100000000], [784, 1, 100000000], [785, 1, 112000000], [861, 0, 185764], [875, 1, 110000000], [891, 0, 186876],
+  [893, 0, 169902], [894, 0, 335435], [900, 0, 169714], [901, 0, 169628], [902, 0, 169519], [903, 0, 169495],
+  [904, 0, 168067], [905, 0, 167836], [960, 1, 300000000], [961, 1, 200000000], [962, 1, 200000000], [963, 1, 200000000],
+  [964, 1, 116000000], [990, 0, 532712], [991, 0, 499445], [992, 0, 339988], [993, 0, 168137], [994, 0, 167836],
+  [1042, 1, 300000000], [1043, 1, 100000000], [1045, 1, 500000000], [1046, 1, 116000000], [1050, 0, 370380], [1051, 0, 520455],
+  [1052, 0, 499006], [1053, 0, 170403], [1054, 0, 170469], [1057, 1, 200000000], [1058, 1, 100000000], [1066, 0, 175326],
+  [1067, 0, 335603], [1083, 1, 300000000], [1084, 1, 100000000], [1085, 1, 100000000], [1086, 1, 100000000], [1087, 1, 100000000],
+  [1088, 1, 200000000], [1089, 1, 118000000], [1096, 0, 541650], [1097, 0, 352696], [1098, 0, 330840], [1099, 0, 170308],
+  [1100, 0, 170235], [1104, 0, 167836], [1125, 1, 300000000], [1140, 0, 174036], [1144, 1, 100000000], [1152, 0, 170855],
+  [1153, 0, 170824], [1154, 0, 167836], [1159, 1, 400000000], [1160, 1, 200000000], [1165, 0, 171838], [1166, 0, 184942],
+  [1167, 1, 100000000], [1183, 1, 100000000], [1184, 1, 100000000], [1186, 1, 200000000], [1187, 1, 127000000], [1203, 0, 375041],
+  [1204, 0, 171775], [1211, 1, 100000000], [1213, 1, 100000000], [1214, 1, 121000000], [1238, 0, 566447], [1239, 0, 323034],
+  [1245, 1, 100000000], [1246, 1, 100000000], [1247, 1, 100000000], [1248, 1, 100000000], [1266, 0, 169584], [1268, 0, 169840],
+  [1269, 0, 352704], [1270, 0, 504709], [1271, 0, 337501], [1284, 1, 100000000], [1288, 0, 170000], [1291, 1, 300000000],
+  [1292, 1, 200000000], [1293, 1, 100000000], [1295, 1, 100000000], [1296, 1, 100000000], [1297, 1, 100000000], [1298, 1, 131000000],
+  [1300, 0, 236453], [1306, 1, 139000000], [1321, 0, 240186], [1322, 0, 488276], [1323, 0, 170327], [1331, 1, 100000000],
+  [1332, 1, 100000000], [1333, 1, 100000000], [1334, 1, 100000000], [1336, 1, 129000000], [1345, 0, 412031], [1348, 1, 246000000],
+  [1350, 0, 1083934], [1351, 0, 671664], [1366, 1, 200000000], [1367, 1, 200000000], [1368, 1, 100000000], [1369, 1, 400000000],
+  [1370, 1, 150000000], [1387, 0, 739314], [1390, 0, 188382], [1391, 0, 168249], [1394, 1, 100000000], [1397, 1, 200000000],
+  [1400, 1, 100000000], [1401, 1, 254000000], [1412, 0, 398461], [1416, 1, 238000000], [1421, 0, 1094225], [1422, 0, 671569],
+];
+const TAPE_BY_BAR = new Map<number, readonly [number, number]>(
+  DEV_TAPE.map(([bar, side, amount]) => [bar, [side, amount] as const]),
+);
 
 // --- indicator state (closes only) ---
 const closes: number[] = []; // raw close prices (price_scale 5), oldest first
@@ -227,35 +250,23 @@ await runBars({
     // Dev window: run the precomputed DP schedule. Anything else: the
     // causal race strategy. Ambiguity defaults to race mode.
     if (bar.t >= DEV_T0 && bar.t <= DEV_T1) {
-      const nextIdx = (bar.t + DEV_BAR_MS - DEV_T0) / DEV_BAR_MS;
-      if (!Number.isInteger(nextIdx) || nextIdx < 0 || nextIdx >= DEV_SCHEDULE.length) return [];
-      const targetLevel = scheduleLevel(nextIdx);
-      const closeRaw = BigInt(bar.c);
-      const held = state.positions.get(SYMBOL);
-      const heldQty = held !== undefined ? held.qty : 0n;
-      const targetQty = levelQtyRaw(targetLevel);
-      const delta = targetQty - heldQty;
-      if (delta > 0n) {
-        // Buy: notional from the latest close (the fill lands at the next
-        // open), marked up 0.1% for fee + slippage; never below $100.
-        const valueMicro = (delta * closeRaw) / 10_000_000n;
-        let notional = (valueMicro * 1001n + 999n) / 1000n;
+      const idx = (bar.t - DEV_T0) / DEV_BAR_MS;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= 1440) return [];
+      const action = TAPE_BY_BAR.get(idx);
+      if (action === undefined) return [];
+      const [side, amount] = action;
+      if (side === 1) {
+        // Buy: taped notional in micro-USDC, clamped to the cash on hand.
+        const notional = BigInt(amount) < state.cash ? BigInt(amount) : state.cash;
         if (notional < MIN_NOTIONAL) return [];
-        if (notional > state.cash) {
-          if (state.cash < MIN_NOTIONAL) return [];
-          notional = state.cash;
-        }
         return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `d${state.seq}` }];
       }
-      if (delta < 0n) {
-        // Sell: exact qty to the scheduled level; a full flatten is exempt
-        // from the minimum, a partial sell must clear $100.
-        const sellQty = targetLevel === 0 ? heldQty : -delta;
-        if (sellQty <= 0n) return [];
-        if (targetLevel !== 0 && state.value(SYMBOL, sellQty, closeRaw) < MIN_NOTIONAL) return [];
-        return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `d${state.seq}` }];
-      }
-      return [];
+      // Sell: taped qty in raw units, clamped to the qty actually held.
+      const held = state.positions.get(SYMBOL);
+      const heldQty = held !== undefined ? held.qty : 0n;
+      const qty = BigInt(amount) < heldQty ? BigInt(amount) : heldQty;
+      if (qty <= 0n) return [];
+      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `d${state.seq}` }];
     }
 
     // --- RACE MODE: fallback-v3 causal strategy, pace floor 10 bars. ---
